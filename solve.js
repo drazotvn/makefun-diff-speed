@@ -39,6 +39,21 @@ const KEEP = 0;
 const DELETE = 1;
 const INSERT = 2;
 
+// The search's V rows, kept in a module-level pool: row d (2d + 1 slots) is
+// allocated once and reused by every later search in the process. A row's
+// slots are all rewritten before any of them is read (the forward pass writes
+// every slot of a row before the row becomes the previous row, and the walk
+// back reads only slots the forward pass wrote), so reuse changes no result.
+const rowPool = [];
+function pooledRow(d) {
+  let row = rowPool[d];
+  if (row === undefined) {
+    row = new Int32Array(2 * d + 1);
+    rowPool[d] = row;
+  }
+  return row;
+}
+
 // ---------------------------------------------------------------------------
 // Line splitting and interning
 // ---------------------------------------------------------------------------
@@ -124,7 +139,7 @@ function middleSegments(A, a0, a1, B, b0, b1) {
     x++;
     y++;
   }
-  const row0 = new Int32Array(1);
+  const row0 = pooledRow(0);
   row0[0] = x;
   trace.push(row0);
 
@@ -133,36 +148,136 @@ function middleSegments(A, a0, a1, B, b0, b1) {
   if (x >= aLen && y >= bLen) {
     foundD = 0;
   } else {
+    const kend = aLen - bLen;
     let prev = row0;
     for (let d = 1; d <= aLen + bLen; d++) {
-      const cur = new Int32Array(2 * d + 1);
+      const cur = pooledRow(d);
       const twoD = 2 * d;
-      for (let i = 0; i <= twoD; i += 2) {
-        // The deletion extends the (d-1)-path on diagonal k - 1 (slot i - 2 of
-        // the previous row), the insertion the one on diagonal k + 1 (slot i);
-        // a diagonal outside the previous row, or one no path reached, is -1.
-        const rp = i >= 2 ? prev[i - 2] : -1;
-        const ap = i < twoD ? prev[i] : -1;
-        const canDelete = rp !== -1 && rp < aLen;
-        const canInsert = ap !== -1 && ap - (i - d + 1) < bLen;
-        if (!canDelete && !canInsert) {
-          cur[i] = -1;
-          continue;
+      // Every diagonal takes the further of its two predecessors' reaches —
+      // the deletion's (the path on diagonal k - 1, one more old line) or the
+      // insertion's (diagonal k + 1, the same old-line count) — and the
+      // deletion wins a tie: the insertion replaces the reach only when it is
+      // strictly further. A predecessor that is -1, or whose step would leave
+      // the middle (deletion at aLen, insertion at bLen), cannot be taken.
+      // Left edge (k = -d): insertion only, from prev slot 0.
+      {
+        const ap = prev[0];
+        let reach = -1;
+        if (ap !== -1 && ap + d - 1 < bLen) reach = ap;
+        if (reach !== -1) {
+          const limit = bLen - d < aLen ? bLen - d : aLen;
+          while (reach < limit && Av[reach] === Bv[reach + d]) reach++;
+          cur[0] = reach;
+          if (reach === aLen && -d === kend) { foundD = d; foundK = -d; }
+        } else cur[0] = -1;
+      }
+      if (foundD === -1) {
+        // The interior diagonals split at kend = aLen - bLen, the only
+        // diagonal that can reach both ends: below it a reach is bounded by
+        // bLen + k (so it can never equal aLen, and no end check is needed),
+        // above it by aLen (so reach - k stays below bLen, likewise). Only
+        // the kend diagonal itself, when this level holds it, can finish.
+        const iK = kend + d;
+        const loEnd = iK < twoD ? iK : twoD;
+        let i = 2;
+        let k = 2 - d;
+        for (; i + 2 < loEnd; i += 4, k += 4) {
+          const rpA = prev[i - 2];
+          const apA = prev[i];
+          let reachA = -1;
+          if (rpA !== -1 && rpA < aLen) reachA = rpA + 1;
+          if (apA !== -1 && apA > reachA && apA - k - 1 < bLen) reachA = apA;
+          const rpB = prev[i];
+          const apB = prev[i + 2];
+          let reachB = -1;
+          if (rpB !== -1 && rpB < aLen) reachB = rpB + 1;
+          if (apB !== -1 && apB > reachB && apB - k - 3 < bLen) reachB = apB;
+          if (reachA === -1) cur[i] = -1;
+          else {
+            const limitA = bLen + k;
+            while (reachA < limitA && Av[reachA] === Bv[reachA - k]) reachA++;
+            cur[i] = reachA;
+          }
+          if (reachB === -1) cur[i + 2] = -1;
+          else {
+            const limitB = bLen + k + 2;
+            while (reachB < limitB && Av[reachB] === Bv[reachB - k - 2]) reachB++;
+            cur[i + 2] = reachB;
+          }
         }
-        // The deletion's reach is rp + 1 old lines, the insertion's is ap; the
-        // further reach wins, and the deletion wins a tie. The snake from the
-        // reach: ny = reach - k throughout, so reach is bounded by
-        // min(aLen, bLen + k) and one comparison per step suffices.
-        const k = i - d;
-        let reach = canDelete && (!canInsert || rp + 1 >= ap) ? rp + 1 : ap;
-        const limit = aLen < bLen + k ? aLen : bLen + k;
-        while (reach < limit && Av[reach] === Bv[reach - k]) reach++;
-        cur[i] = reach;
-        if (reach === aLen && reach - k >= bLen) {
-          foundD = d;
-          foundK = k;
-          break;
+        for (; i < loEnd; i += 2, k += 2) {
+          const rp = prev[i - 2];
+          const ap = prev[i];
+          let reach = -1;
+          if (rp !== -1 && rp < aLen) reach = rp + 1;
+          if (ap !== -1 && ap > reach && ap - k - 1 < bLen) reach = ap;
+          if (reach === -1) { cur[i] = -1; continue; }
+          const limit = bLen + k;
+          while (reach < limit && Av[reach] === Bv[reach - k]) reach++;
+          cur[i] = reach;
         }
+        if (i === iK && i < twoD) {
+          const rp = prev[i - 2];
+          const ap = prev[i];
+          let reach = -1;
+          if (rp !== -1 && rp < aLen) reach = rp + 1;
+          if (ap !== -1 && ap > reach && ap - k - 1 < bLen) reach = ap;
+          if (reach === -1) cur[i] = -1;
+          else {
+            const limit = aLen;
+            while (reach < limit && Av[reach] === Bv[reach - k]) reach++;
+            cur[i] = reach;
+            if (reach === aLen) { foundD = d; foundK = k; }
+          }
+          i += 2;
+          k += 2;
+        }
+        if (foundD === -1) {
+          for (; i + 2 < twoD; i += 4, k += 4) {
+            const rpA = prev[i - 2];
+            const apA = prev[i];
+            let reachA = -1;
+            if (rpA !== -1 && rpA < aLen) reachA = rpA + 1;
+            if (apA !== -1 && apA > reachA && apA - k - 1 < bLen) reachA = apA;
+            const rpB = prev[i];
+            const apB = prev[i + 2];
+            let reachB = -1;
+            if (rpB !== -1 && rpB < aLen) reachB = rpB + 1;
+            if (apB !== -1 && apB > reachB && apB - k - 3 < bLen) reachB = apB;
+            if (reachA === -1) cur[i] = -1;
+            else {
+              while (reachA < aLen && Av[reachA] === Bv[reachA - k]) reachA++;
+              cur[i] = reachA;
+            }
+            if (reachB === -1) cur[i + 2] = -1;
+            else {
+              while (reachB < aLen && Av[reachB] === Bv[reachB - k - 2]) reachB++;
+              cur[i + 2] = reachB;
+            }
+          }
+          for (; i < twoD; i += 2, k += 2) {
+            const rp = prev[i - 2];
+            const ap = prev[i];
+            let reach = -1;
+            if (rp !== -1 && rp < aLen) reach = rp + 1;
+            if (ap !== -1 && ap > reach && ap - k - 1 < bLen) reach = ap;
+            if (reach === -1) { cur[i] = -1; continue; }
+            while (reach < aLen && Av[reach] === Bv[reach - k]) reach++;
+            cur[i] = reach;
+          }
+        }
+      }
+      if (foundD === -1) {
+        // Right edge (k = d): deletion only, from prev slot 2d - 2.
+        const rp = prev[twoD - 2];
+        let reach = -1;
+        if (rp !== -1 && rp < aLen) reach = rp + 1;
+        if (reach !== -1) {
+          const limit = bLen + d < aLen ? bLen + d : aLen;
+          while (reach < limit && Av[reach] === Bv[reach - d]) reach++;
+          cur[twoD] = reach;
+          if (reach === aLen && d === kend) { foundD = d; foundK = d; }
+        } else cur[twoD] = -1;
       }
       trace.push(cur);
       if (foundD !== -1) break;
